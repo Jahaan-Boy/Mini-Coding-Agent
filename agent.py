@@ -1,23 +1,83 @@
 import subprocess
-import anthropic
+from google import genai
+from google.genai import types
 from dotenv import load_dotenv
 import os
 from pathlib import Path
 load_dotenv()
 
-ANTHROPIC_MODEL="claude-sonnet-4-0"
-ANTHROPIC_API_KEY=os.getenv("ANTHROPIC_API_KEY")
+GEMINI_MODEL=os.getenv("GEMINI_MODEL")
+GEMINI_API_KEY=os.getenv("GEMINI_API_KEY")
 
-if not ANTHROPIC_API_KEY:
-    raise ValueError("API KEY for model no set")
+if not GEMINI_API_KEY:
+    raise ValueError("API KEY for model not set")
 
-if not ANTHROPIC_MODEL:
+if not GEMINI_MODEL:
     raise ValueError("Model is not set")
 
-ANTHROPIC_TOOLS=[
-    {"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"},
-    {"type": "web_search_20250305", "name": "web_search", "max_uses": 5},
-    {"type": "bash_20250124", "name": "bash"},
+GEMINI_TOOLS=[
+    types.Tool(
+        function_declarations=[
+            types.FunctionDeclaration(
+                name="view",
+                description="View the contents of a file or list the entries of a directory.",
+                parameters_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file or directory."},
+                    },
+                    "required": ["path"],
+                },
+            ),
+            types.FunctionDeclaration(
+                name="create",
+                description="Create or overwrite a file with the given text.",
+                parameters_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to create."},
+                        "file_text": {"type": "string", "description": "Full text content to write to the file."},
+                    },
+                    "required": ["path", "file_text"],
+                },
+            ),
+            types.FunctionDeclaration(
+                name="str_replace",
+                description="Replace the first occurrence of old_str with new_str in a file.",
+                parameters_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to modify."},
+                        "old_str": {"type": "string", "description": "Exact string to replace."},
+                        "new_str": {"type": "string", "description": "Replacement string."},
+                    },
+                    "required": ["path", "old_str", "new_str"],
+                },
+            ),
+            types.FunctionDeclaration(
+                name="bash",
+                description="Execute a shell command.",
+                parameters_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "The shell command to execute."},
+                    },
+                    "required": ["command"],
+                },
+            ),
+            types.FunctionDeclaration(
+                name="web_search",
+                description="Search the web for up-to-date information.",
+                parameters_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search query."},
+                    },
+                    "required": ["query"],
+                },
+            ),
+        ]
+    )
 ]
 
 def execute_tool(toolname: str, tool_input: dict) -> dict:
@@ -80,4 +140,89 @@ def execute_tool(toolname: str, tool_input: dict) -> dict:
     except Exception as e:
         return { "content": f"Error executing {toolname}: {str(e)}", "isError": True }
 
-    
+
+if __name__ == "__main__":
+    prompt_content = Path("prompt.md").read_text()
+    system_prompt = prompt_content[prompt_content.find("<role>") + 6 : prompt_content.find("</role>")].strip()
+    instructions_content = prompt_content[prompt_content.find("<thinking_process>") :].strip()
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+
+    while True:
+        user_input = input("User: ")
+
+        contents = [
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_text(text=instructions_content),
+                    types.Part.from_text(text=user_input),
+                ],
+            )
+        ]
+
+        while True:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    max_output_tokens=4096,
+                    temperature=0.2,
+                    tools=GEMINI_TOOLS,
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                ),
+            )
+
+            candidate = response.candidates[0] if response.candidates else None
+            parts = candidate.content.parts if candidate and candidate.content and candidate.content.parts else []
+
+            tool_calls = []
+            for part in parts:
+                if part.text and not part.thought:
+                    print(part.text)
+                if part.function_call:
+                    tool_calls.append(part.function_call)
+
+            if tool_calls:
+                contents.append(candidate.content)
+                tool_results = []
+                print(f"Executing {len(tool_calls)} tool(s) ....")
+                for fc in tool_calls:
+                    toolname = fc.name
+                    tool_input = dict(fc.args or {})
+                    print(f"Executing tool: {toolname}")
+
+                    if toolname == "web_search":
+                        query = tool_input.get("query", "")
+                        print(f"Searched for: {query}")
+                        try:
+                            search_resp = client.models.generate_content(
+                                model=GEMINI_MODEL,
+                                contents=query,
+                                config=types.GenerateContentConfig(
+                                    tools=[types.Tool(google_search=types.GoogleSearch())]
+                                ),
+                            )
+                            result = {"content": search_resp.text or "", "isError": False}
+                        except Exception as e:
+                            result = {"content": f"Error executing web_search: {e}", "isError": True}
+                    else:
+                        result = execute_tool(toolname, tool_input)
+
+                    print(result["content"])
+                    tool_results.append(
+                        types.Part.from_function_response(
+                            name=toolname,
+                            response=(
+                                {"error": result["content"]}
+                                if result["isError"]
+                                else {"result": result["content"]}
+                            ),
+                        )
+                    )
+
+                contents.append(types.Content(role="user", parts=tool_results))
+                continue
+            else:
+                break
