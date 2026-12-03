@@ -4,6 +4,9 @@ from google.genai import types
 from dotenv import load_dotenv
 import os
 from pathlib import Path
+import re
+import shutil
+
 load_dotenv()
 
 GEMINI_MODEL=os.getenv("GEMINI_MODEL")
@@ -76,9 +79,107 @@ GEMINI_TOOLS=[
                     "required": ["query"],
                 },
             ),
+            types.FunctionDeclaration(
+                name="glob",
+                description="Find files in the project using glob patterns.",
+                parameters_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string"}
+                    },
+                    "required": ["pattern"]
+                }
+            ),
+
+            types.FunctionDeclaration(
+                name="grep",
+                description="Search file contents using a regular expression.",
+                parameters_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string"},
+                        "file_glob": {"type": "string"},
+                        "case_sensitive": {"type": "boolean"},
+                        "context_lines": {"type": "integer"}
+                    },
+                    "required": ["pattern"]
+                }
+            ),
         ]
     )
 ]
+
+def glob_files(pattern: str, path: str="."):
+    root=Path(path).resolve()
+
+    if not root.is_dir():
+        return { "content": "Directory does not exist", "isError": True }
+
+    try:
+        files=[str(p.relative_to(root)) for p in root.glob(pattern) if p.is_file()]
+        return {
+            "content": "\n".join(files[:500]) or "No matching files",
+            "isError": False
+        }
+
+    except Exception as e:
+        return {"content": str(e), "isError": True}
+
+def grep_files(pattern: str, path: str=".", file_glob: str="*", case_sensitive: bool=True, context_lines: int=0):
+    root=Path(path).resolve()
+
+    if not root.exists():
+        return {"content": "Path does not exist", "isError": True}
+
+    flags=0 if case_sensitive else re.IGNORECASE
+    results=[]
+
+    try:
+        files= [root] if root.is_file() else root.rglob(file_glob)
+
+        for file in files:
+            if not file.is_file():
+                continue
+
+            if any(part in {
+                ".git", "node_modules", ".venv", "__pycache__", "dist", "build"
+                } for part in file.parts): continue
+            
+            try:
+                lines=file.read_text(encoding="utf-8", errors="ignore").splitlines()
+
+                for i, line in enumerate(lines):
+                    if re.search(pattern, line, flags):
+                        start=max(0, i-context_lines)
+                        end=min(len(lines), i+context_lines+1)
+
+                        results.append(
+                            f"\n{file}:{i+1}\n" +
+                            "\n".join(
+                                f"{j+1}: {lines[j]}"
+                                for j in range(start, end)
+                            )
+                        )
+
+                        if len(results)>=100:
+                            break
+
+                if len(results)>=100:
+                    break
+            
+            except (OSError, UnicodeError):
+                continue
+        return {
+            "content": "\n".join(results) or "No matches found",
+            "isError": False
+        }
+
+    except re.error as e:
+        return {"content": f"Invalid regex: {e}", "isError": True}
+
+
 
 def execute_tool(toolname: str, tool_input: dict) -> dict:
     try:
@@ -133,6 +234,21 @@ def execute_tool(toolname: str, tool_input: dict) -> dict:
             )
             output = f"stdout: {result.stdout}\nstderr: {result.stderr}"
             return {"content": output, "isError": result.returncode!=0}
+        
+        elif toolname=="glob":
+            return glob_files(
+                pattern=tool_input["pattern"],
+                path=tool_input.get("path", ".")
+            )
+
+        elif toolname=="grep":
+            return grep_files(
+                pattern=tool_input["pattern"],
+                path=tool_input.get("path", "."),
+                file_glob=tool_input.get("file_glob", "*"),
+                case_sensitive=tool_input.get("case_sensitive", True),
+                context_lines=tool_input.get("context_lines", 0)
+            )
 
         else:
             return { "content": f"Error: Unknown tool '{toolname}'", "isError": True }
